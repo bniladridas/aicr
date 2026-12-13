@@ -97,10 +97,14 @@ func addManifestPin(pins map[string]*manifestPin, images []string, by string) {
 //     of another image, are still done by hand.
 //   - Each version the BOM surveys must resolve to an entry, so this test and
 //     make bom-docs agree.
-//   - The images each manifest deployment of the registry or a leaf recipe
-//     runs must resolve to a manifests entry. A new operator image therefore
-//     fails until the file has an entry for it. Re-reading the images that
-//     operator launches is still done by hand.
+//   - The container images each manifest deployment of the registry or a
+//     leaf recipe runs must resolve to a manifests entry, and its manifests
+//     must lie under components/<name>/manifests, which make bom-docs
+//     surveys. A new tag or digest of a declared operator therefore fails
+//     until the file has an entry for it. So does an operator from another
+//     repository when no other entry matches. Beside another declared
+//     operator it passes, and only the stale entry it leaves behind fails.
+//     Re-reading the images an operator launches is still done by hand.
 //   - For a registry entry with no chart or Kustomize source, the images of
 //     the embedded manifests the BOM surveys must resolve too, so this test
 //     and make bom-docs agree.
@@ -197,8 +201,9 @@ func TestDeclaredImagesAnchored(t *testing.T) {
 // of cfg, its registry entry, when non-nil, and that of each leaf recipe that
 // enables it, each with no Helm chart or Kustomize source and at least one
 // manifestFiles or preManifestFiles entry, keyed by the container images its
-// manifests run. It returns an error when a manifest cannot be read or does
-// not decode.
+// manifests run. It returns an error when a manifest lies outside
+// components/<name>/manifests, the directory make bom-docs surveys, or cannot
+// be read or does not decode.
 func manifestPins(
 	ctx context.Context,
 	dp recipe.DataProvider,
@@ -215,6 +220,11 @@ func manifestPins(
 		}
 		var images []string
 		for _, p := range files {
+			if dir := "components/" + name + "/manifests/"; !strings.HasPrefix(path.Clean(p), dir) {
+				return errors.New(errors.ErrCodeInvalidRequest, fmt.Sprintf("%s deploys manifest %s of component %q "+
+					"from outside %s, which make bom-docs does not survey, so its operator's launched images would "+
+					"miss the BOM. Move it there", by, p, name, dir))
+			}
 			data, err := recipe.GetManifestContentWithContext(ctx, dp, p)
 			if err != nil {
 				return err
@@ -342,7 +352,8 @@ func declaredProblems(name string, d *bom.DeclaredImages, pins componentPins) []
 	for i := range d.Manifests {
 		if m := &d.Manifests[i]; !usedManifests.Has(m) {
 			problems = append(problems, fmt.Sprintf("the recipes/components/%s/%s entry for operator image %s, which "+
-				"no manifest that the registry, a leaf recipe or the BOM survey reads deploys, is stale. Delete it",
+				"no manifest that the registry, a leaf recipe or the BOM survey reads deploys, is stale. If an operator "+
+				"from another repository replaced it, add an entry for that operator's image first. Then delete it",
 				name, bom.DeclaredImagesFile, m.OperatorImage))
 		}
 	}
@@ -440,7 +451,8 @@ manifests:
 		{name: "stale manifest entry", manifestsFile: true,
 			manifests: []manifestPin{{images: []string{"example.com/op/operator:v1"}, by: sets.New("the registry")}},
 			want: []string{"the recipes/components/op/images.yaml entry for operator image example.com/op/helper:v1, " +
-				"which no manifest that the registry, a leaf recipe or the BOM survey reads deploys, is stale. Delete it"}},
+				"which no manifest that the registry, a leaf recipe or the BOM survey reads deploys, is stale. If an " +
+				"operator from another repository replaced it, add an entry for that operator's image first"}},
 		{name: "BOM survey that resolves to no entry", manifestsFile: true,
 			manifests: []manifestPin{
 				{images: both, by: sets.New("the registry")},
@@ -627,6 +639,12 @@ func TestManifestPins(t *testing.T) {
 			}},
 		{name: "component missing from the registry keeps its leaf deployments", leaves: leaves[:1],
 			want: map[string][]string{"example.com/op/operator:v1": {"leaf recipe a"}}},
+		{name: "manifest outside the component's manifests directory", leaves: []recipe.ResolvedLeaf{
+			leaf("m", manifestRef([]string{"components/shared/manifests/operator.yaml"}, nil, nil))},
+			wantCode: errors.ErrCodeInvalidRequest},
+		{name: "manifest path that leaves the manifests directory", leaves: []recipe.ResolvedLeaf{
+			leaf("m", manifestRef([]string{"components/op/manifests/../../shared/operator.yaml"}, nil, nil))},
+			wantCode: errors.ErrCodeInvalidRequest},
 		{name: "image outside a container is not part of a deployment", leaves: []recipe.ResolvedLeaf{
 			leaf("m", manifestRef([]string{"components/op/manifests/moved.yaml"}, nil, nil))},
 			want: map[string][]string{"example.com/new/operator:v2": {"leaf recipe m"}}},

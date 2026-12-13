@@ -864,9 +864,15 @@ charts:
   ```
 
   `make bom-docs` and `TestDeclaredImagesAnchored` look the entries up by
-  the container images the vendored manifests run, as described below, so a
-  change to the operator image fails until the file has an entry for the
-  new reference. A template resolves only against a chart render, so
+  the container images the vendored manifests run, as described below. A
+  new tag or digest of a declared operator fails until the file has an
+  entry for it, and so does an operator from another repository when no
+  other entry matches. Beside another declared operator, an operator from
+  another repository passes, and only the stale entry of the one it
+  replaced fails. Add the replacement's entry before deleting the stale
+  one. A manifest component's manifests must lie under
+  `recipes/components/<name>/manifests/`, the directory `make bom-docs`
+  surveys. A template resolves only against a chart render, so
   neither checks one on a `manifests` entry, and both reject one. `aicr
   mirror list` does not read `manifests` entries yet and fails on a file
   that has them. Reading them there follows in
@@ -934,27 +940,31 @@ images makes the file invalid. `make bom-docs` also fails when a template
 does not resolve to its `image`, or reads a value from one of the
 component's manifests.
 
-`TestDeclaredImagesAnchored` in `tools/bom` fails `make test` when the
-file no longer matches the chart pins and manifests AICR ships. It looks up
-each chart pin the registry or a leaf recipe deploys, and each version the
-BOM surveys, the way the BOM does. For a component with no chart or
-Kustomize source, it extracts the container images of the `manifestFiles` and
+`TestDeclaredImagesAnchored` in `tools/bom` fails `make test` when the file
+no longer matches the chart pins and manifests AICR ships. It looks up each
+chart pin the registry or a leaf recipe deploys, and each version the BOM
+surveys, the way the BOM does. For a component with no chart or Kustomize
+source, it extracts the container images of the `manifestFiles` and
 `preManifestFiles` that the registry and each leaf recipe deploy, and of the
 embedded manifests the BOM surveys, and looks each set up the same way. It
 fails when one of them resolves to no entry, when an entry matches none of
-them, when the file is invalid, or when a component in
-`launchingComponents` has no file. A pin bump, or a change to the vendored
-operator image, therefore cannot merge until it adds an entry for the new
-pin or image. The test checks only that the entry exists and parses, not
-that what it lists matches. `make bom-docs` checks which images a
-`rendered` list names and that each pin pins its own image, for each
-version it surveys. Re-reading the images the operator launches, and
-confirming that no pin path also sets a workload of another image, are
-still done by hand. The entry for the old pin or image goes in the same
-change once nothing deploys it. The test reads the recipes and the registry
-only, and renders no chart. In CI it runs in the `Race + coverage` job of
-the merge gate's `tests` job, which runs for every change outside `docs/`,
-Markdown and `LICENSE`, so a pin bump that touches only `recipes/` runs it.
+them, when the file is invalid, when a manifest component deploys a manifest
+from outside its own `manifests` directory, or when a component in
+`launchingComponents` has no file. A pin bump, or a new tag or digest of a
+declared operator, therefore cannot merge until it adds an entry for the new
+pin or image. An operator from another repository fails only when no other
+entry matches, or through the stale entry of the operator it replaced, whose
+message asks for the replacement's entry first. The test checks only that
+the entry exists and parses, not that what it lists matches. `make bom-docs`
+checks which images a `rendered` list names and that each pin pins its own
+image, for each version it surveys. Re-reading the images the operator
+launches, and confirming that no pin path also sets a workload of another
+image, are still done by hand. The entry for the old pin or image goes in
+the same change once nothing deploys it. The test reads the recipes and the
+registry only, and renders no chart. In CI it runs in the `Race + coverage`
+job of the merge gate's `tests` job, which runs for every change outside
+`docs/`, Markdown and `LICENSE`, so a pin bump that touches only `recipes/`
+runs it.
 
 **`aicr mirror list`.** For each component a recipe deploys, `mirror list`
 adds the `launched` images of the entry for the chart repository, chart
