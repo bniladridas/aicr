@@ -1825,6 +1825,34 @@ spec:
         image: example.com/op/extra:1.0.0
 {{- end }}
 `, want: []string{"example.com/op/extra:1.0.0", "example.com/op/helper:1.0.0"}},
+		{name: "container list in a CRD schema default", data: `kind: CustomResourceDefinition
+spec:
+  versions:
+  - name: v1
+    schema:
+      openAPIV3Schema:
+        properties:
+          spec:
+            default:
+              template:
+                spec:
+                  containers: [{name: op, image: example.com/op/operator:1.0.0}]
+---
+kind: Deployment
+spec:
+  template:
+    spec:
+      containers: [{name: op, image: example.com/new/operator:2.0.0}]
+`, want: []string{"example.com/new/operator:2.0.0"}},
+		{name: "image with no tag or registry", data: `kind: Deployment
+spec:
+  template:
+    spec:
+      containers:
+      - {name: op, image: docker.io/acme/operator:1.0.0}
+      - {name: shadow, image: acme/operator}
+      - {name: empty, image: ""}
+`, want: []string{"acme/operator", "docker.io/acme/operator:1.0.0"}},
 		{name: "no workload", data: "kind: ConfigMap\ndata: {a: b}\n"},
 		{name: "document that does not decode", data: "a: [b", wantCode: errors.ErrCodeInvalidRequest},
 	}

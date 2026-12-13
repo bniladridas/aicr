@@ -912,7 +912,8 @@ For a component with no Helm chart or Kustomize source, the BOM lists the
 `launched` images of every `manifests` entry whose `operatorImage` is among
 the images of the containers and init containers its embedded manifests run.
 A reference anywhere else in the manifests, such as one a ConfigMap or an env
-value holds, does not count, since it is no evidence the operator runs.
+value holds, or a container list in a CustomResourceDefinition's schema
+default, does not count, since it is no evidence the operator runs.
 References compare as written, so `operatorImage` must be spelled as the
 container's `image` spells it. No entry matching is an error, and so is a
 container that runs another tag or digest of a repository an entry's

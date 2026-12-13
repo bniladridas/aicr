@@ -607,6 +607,13 @@ func TestSurveyComponentDeclaredManifestImages(t *testing.T) {
 				"---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  image: example.com/op/operator:1.0.0\n",
 			wantMsg: `no entry for an operator image among the images its manifests deploy, ` +
 				`["example.com/new/operator:2.0.0"]`},
+		{name: "untagged spelling of the declared operator in another container",
+			file: "component: op\nmanifests:\n  - operatorImage: docker.io/acme/operator:1.0.0\n" +
+				"    launched: [{image: docker.io/library/alpine:3.10, source: flag}]\n",
+			manifest: "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: op\nspec:\n  template:\n    spec:\n" +
+				"      containers:\n      - {name: op, image: docker.io/acme/operator:1.0.0}\n" +
+				"      - {name: shadow, image: acme/operator}\n",
+			wantMsg: "no entry for operator image acme/operator, which its manifests deploy"},
 		{name: "manifest that does not decode", file: declaredManifestsFixture, manifest: "a: [b\n",
 			wantMsg: "extract container images from components/op/manifests/op.yaml"},
 		{name: "another tag of the declared operator outside a container", file: declaredManifestsFixture,

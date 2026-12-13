@@ -153,21 +153,32 @@ func ExtractImagesFromYAML(data []byte) ([]string, error) {
 // ExtractContainerImagesFromYAML returns the sorted, de-duplicated images of
 // the containers and init containers of every pod spec in data, wherever the
 // object nests it, after replacing Helm template directives as
-// ExtractImageSetFromYAML does. An image still holding a directive is skipped.
+// ExtractImageSetFromYAML does. An empty image, or one still holding a
+// directive, is skipped. Any other image is returned as written, even with no
+// tag or registry, since a container's image field holds nothing else.
 // Unlike ExtractImageSetFromYAML it returns no reference outside a container's
-// image field, so an image a ConfigMap or an env value names is not returned.
-// It returns an ErrCodeInvalidRequest error for a document that does not
-// decode.
+// image field, so an image a ConfigMap or an env value names is not returned,
+// and it skips CustomResourceDefinition documents, whose schema defaults and
+// examples run nothing. It returns an ErrCodeInvalidRequest error for a
+// document that does not decode.
 func ExtractContainerImagesFromYAML(data []byte) ([]string, error) {
-	rc, err := IndexRenderedContainers(stripHelmTemplates(data))
+	rc := &RenderedContainers{}
+	err := EachYAMLDocument(stripHelmTemplates(data), func(doc *yaml.Node) error {
+		if documentKind(doc) != "CustomResourceDefinition" {
+			rc.walk(doc)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
 	var out []string
 	for _, c := range rc.containers {
-		if img := strings.TrimSpace(c.image); isLikelyImage(img) {
-			out = append(out, img)
+		img := strings.TrimSpace(c.image)
+		if img == "" || strings.Contains(img, helmTemplatePlaceholder) || strings.Contains(img, "{{") {
+			continue
 		}
+		out = append(out, img)
 	}
 	slices.Sort(out)
 	return slices.Compact(out), nil
