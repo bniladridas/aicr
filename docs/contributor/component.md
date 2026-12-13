@@ -863,12 +863,14 @@ charts:
           source: Default of the operator's --init-image flag, which the vendored Deployment does not set.
   ```
 
-  Only the parser reads `manifests` today. Until the BOM,
-  `TestDeclaredImagesAnchored` and `aicr mirror list` read it, which
-  follows in [#3659](https://github.com/NVIDIA/aicr/issues/3659),
-  `TestDeclaredImagesAnchored` and `aicr mirror list` fail on a file with
-  `manifests` entries, and so does `make bom-docs` for a component in the
-  registry.
+  `make bom-docs` and `TestDeclaredImagesAnchored` look the entries up by
+  the images the vendored manifests deploy, as described below, so a
+  change to the operator image fails until the file has an entry for the
+  new reference. A template resolves only against a chart render, so
+  neither checks one on a `manifests` entry, and both reject one. `aicr
+  mirror list` does not read `manifests` entries yet and fails on a file
+  that has them. Reading them there follows in
+  [#3659](https://github.com/NVIDIA/aicr/issues/3659).
 - The file is parsed fail-closed. An unknown key, a second YAML document,
   a `component` other than the directory name, both `charts` and
   `manifests` entries, a duplicate entry or image,
@@ -906,33 +908,49 @@ literal except that `_` and `+` are the same, so `v1.7.0` does not match
 not count either. Two entries that name the same chart version in one
 repository are duplicates.
 
+For a component with no Helm chart or Kustomize source, the BOM lists the
+`launched` images of every `manifests` entry whose `operatorImage` is among
+the images its embedded manifests deploy. References compare as written, the
+way the image scan returns them, so `operatorImage` must be spelled as the
+manifest spells it. No entry matching is an error, and so is a manifest that
+deploys another tag or digest of a repository an entry's `operatorImage`
+names, even beside a matching one.
+
 `make bom-docs`, `make lint` (through `bom-pinning-check`) and so
 `make qualify` fail when a surveyed version has no entry, when several
-entries from other repositories match, when the file is invalid, when a
-component that deploys no Helm chart has the file, or when a component in
-`launchingComponents` in `pkg/bom/declared.go` has no file. An entry of
-such a component that lists no `launched` images makes the file invalid.
-`make bom-docs` also fails when a template does not resolve to its
-`image`, or reads a value from one of the component's manifests.
+entries from other repositories match, when the embedded manifests of a
+component with no chart deploy no declared operator image or another tag or
+digest of one, when the file is invalid, when a `manifests` entry has a
+template, when a Kustomize component has the file, or when a component in
+`launchingComponents` in `pkg/bom/declared.go` has no file. A Helm
+component with only `manifests` entries, and a manifest component with only
+`charts` entries, fail as a version with no entry does.
+An entry of a component in `launchingComponents` that lists no `launched`
+images makes the file invalid. `make bom-docs` also fails when a template
+does not resolve to its `image`, or reads a value from one of the
+component's manifests.
 
 `TestDeclaredImagesAnchored` in `tools/bom` fails `make test` when the
-file no longer matches the chart pins AICR ships. It looks up each chart
-pin the registry or a leaf recipe deploys, and each version the BOM
-surveys, the way the BOM does. It fails when one of them resolves to no
-entry, when an entry matches none of them, when the file is invalid, or
-when a component in `launchingComponents` has no file. A pin bump
-therefore cannot merge until it adds an entry for the new pin. The test
-checks only that the entry exists and parses, not that what it lists
-matches the new version. `make bom-docs` checks which images a
+file no longer matches the chart pins and manifests AICR ships. It looks up
+each chart pin the registry or a leaf recipe deploys, and each version the
+BOM surveys, the way the BOM does. For a component with no chart or
+Kustomize source, it extracts the images of the `manifestFiles` and
+`preManifestFiles` that the registry and each leaf recipe deploy, and of the
+embedded manifests the BOM surveys, and looks each set up the same way. It
+fails when one of them resolves to no entry, when an entry matches none of
+them, when the file is invalid, or when a component in
+`launchingComponents` has no file. A pin bump, or a change to the vendored
+operator image, therefore cannot merge until it adds an entry for the new
+pin or image. The test checks only that the entry exists and parses, not
+that what it lists matches. `make bom-docs` checks which images a
 `rendered` list names and that each pin pins its own image, for each
-version it surveys. Re-reading the images the operator launches at the new
-pin, and confirming that no pin path also sets a workload of another
-image, are still done by hand. The entry for the old pin goes in the same
-change once nothing pins it. The test
-reads the recipes and the registry only, and renders no chart. In CI it
-runs in the `Race + coverage` job of the merge gate's `tests` job, which
-runs for every change outside `docs/`, Markdown and `LICENSE`, so a pin
-bump that touches only `recipes/` runs it.
+version it surveys. Re-reading the images the operator launches, and
+confirming that no pin path also sets a workload of another image, are
+still done by hand. The entry for the old pin or image goes in the same
+change once nothing deploys it. The test reads the recipes and the registry
+only, and renders no chart. In CI it runs in the `Race + coverage` job of
+the merge gate's `tests` job, which runs for every change outside `docs/`,
+Markdown and `LICENSE`, so a pin bump that touches only `recipes/` runs it.
 
 **`aicr mirror list`.** For each component a recipe deploys, `mirror list`
 adds the `launched` images of the entry for the chart repository, chart

@@ -79,14 +79,18 @@ supply-chain dashboards without conversion.
   failures are retried up to three times before they count.
 - A component's `images.yaml` adds the `launched` images of its `charts`
   entry for each surveyed chart version, default and variant, with or
-  without `-skip-helm`. A file with no entry for a surveyed version, an
-  invalid file, a file on a component that deploys no Helm chart, or a
-  missing file for a component in `launchingComponents` in
-  `pkg/bom/declared.go` fails the run in every mode. An entry of such a
-  component that lists no `launched` images makes the file invalid. A
-  template that does not resolve to its `image`, or that reads a value from
-  one of the component's manifests, fails the run too, but only without
-  `-skip-helm` and when the chart renders with no warning. See
+  without `-skip-helm`. For a component with no Helm chart or Kustomize
+  source, it adds those of each `manifests` entry whose `operatorImage` the
+  component's embedded manifests deploy. A file with no entry for a surveyed
+  version, a manifest component whose embedded manifests deploy no declared
+  operator image or another tag or digest of one, an invalid file, a
+  template on a `manifests` entry, a file on a Kustomize component, or a
+  missing file for a component in
+  `launchingComponents` in `pkg/bom/declared.go` fails the run in every
+  mode. An entry of such a component that lists no `launched` images makes
+  the file invalid. A template that does not resolve to its `image`, or that
+  reads a value from one of the component's manifests, fails the run too, but
+  only without `-skip-helm` and when the chart renders with no warning. See
   [Declared Images](../../docs/contributor/component.md#declared-images).
 - When the entry also has a `rendered` list, each chart version that
   renders is checked against it, and rendered once more with a probe digest

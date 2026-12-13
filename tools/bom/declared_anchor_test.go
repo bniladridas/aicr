@@ -16,6 +16,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"path"
@@ -27,7 +28,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"aicr.run/pkg/bom"
+	"aicr.run/pkg/errors"
+	"aicr.run/pkg/errors/errorstest"
 	"aicr.run/pkg/recipe"
+	"aicr.run/pkg/recipe/providertest"
 )
 
 // chartPin is one chart version a component is deployed or surveyed at.
@@ -46,21 +50,44 @@ func (p chartPin) String() string {
 	return fmt.Sprintf("%s %s@%s", p.Repository, p.Chart, p.Version)
 }
 
-// componentPins holds the chart pins of one component, each with what pins
-// it. deployed holds the pins the registry and each leaf recipe deploy.
-// surveyed holds the variant versions the BOM surveys at the registry
-// repository and chart, with the overlays and mixins that pin them. The BOM
-// also surveys the registry pin, which deployed holds. registryWithoutChart
-// reports whether the registry deploys the component with no Helm chart.
+// componentPins holds the chart pins and manifest deployments of one
+// component, each with what deploys it. deployed holds the pins the registry
+// and each leaf recipe deploy. surveyed holds the variant versions the BOM
+// surveys at the registry repository and chart, with the overlays and mixins
+// that pin them. The BOM also surveys the registry pin, which deployed holds.
+// manifests holds the deployments with no Helm chart or Kustomize source, and
+// the BOM survey of a registry entry with neither, keyed by the images their
+// manifests deploy. registryKustomize reports whether the registry deploys
+// the component from a Kustomize source.
 type componentPins struct {
-	deployed             map[chartPin]sets.Set[string]
-	surveyed             map[chartPin]sets.Set[string]
-	registryWithoutChart bool
+	deployed          map[chartPin]sets.Set[string]
+	surveyed          map[chartPin]sets.Set[string]
+	manifests         map[string]*manifestPin
+	registryKustomize bool
+}
+
+// manifestPin is a sorted, de-duplicated set of images that manifests deploy,
+// as bom.ExtractImageSetFromYAML returns them, with what deploys or surveys
+// them.
+type manifestPin struct {
+	images []string
+	by     sets.Set[string]
+}
+
+// addManifestPin records in pins that by deploys or surveys manifests that
+// hold images.
+func addManifestPin(pins map[string]*manifestPin, images []string, by string) {
+	images = sets.List(sets.New(images...))
+	key := strings.Join(images, "\n")
+	if pins[key] == nil {
+		pins[key] = &manifestPin{images: images, by: sets.New[string]()}
+	}
+	pins[key].by.Insert(by)
 }
 
 // TestDeclaredImagesAnchored checks the images.yaml of each component that
-// has one or is in declaredRequiredComponents against the chart pins AICR
-// ships:
+// has one or is in declaredRequiredComponents against the chart pins and
+// vendored manifests AICR ships:
 //   - Each chart pin the registry or a leaf recipe deploys must resolve to an
 //     entry. A pin bump therefore fails until the file has an entry for the
 //     new pin. The entry only has to parse. make bom-docs checks which
@@ -70,14 +97,21 @@ type componentPins struct {
 //     of another image, are still done by hand.
 //   - Each version the BOM surveys must resolve to an entry, so this test and
 //     make bom-docs agree.
-//   - Each entry must match one of those pins, so a stale entry fails.
+//   - The images each manifest deployment of the registry or a leaf recipe
+//     runs must resolve to a manifests entry. A new operator image therefore
+//     fails until the file has an entry for it. Re-reading the images that
+//     operator launches is still done by hand.
+//   - For a registry entry with no chart or Kustomize source, the images of
+//     the embedded manifests the BOM surveys must resolve too, so this test
+//     and make bom-docs agree.
+//   - Each entry must match one of those pins or deployments, so a stale entry
+//     fails.
 //   - Each component in declaredRequiredComponents must keep its file.
 //   - Each file must parse, so an entry with no launched images fails for a
 //     component in bom.LaunchingComponents.
-//   - A component whose registry entry deploys no Helm chart must have no
-//     file, as make bom-docs requires.
-//   - No file may have manifests entries, which neither make bom-docs nor
-//     this test reads yet, whatever the component's registry entry.
+//   - A component whose registry entry deploys a Kustomize source must have
+//     no file, and no manifests entry may have a template, as make bom-docs
+//     requires.
 func TestDeclaredImagesAnchored(t *testing.T) {
 	ctx := t.Context()
 	repoRoot := filepath.Join("..", "..")
@@ -93,7 +127,15 @@ func TestDeclaredImagesAnchored(t *testing.T) {
 	if err != nil {
 		t.Fatalf("derive BOM variants: %v", err)
 	}
+	driverTargets, err := loadCatalogDriverTargets(ctx, repoRoot)
+	if err != nil {
+		t.Fatalf("load driver targets: %v", err)
+	}
 	dp := recipe.NewEmbeddedDataProvider(recipe.GetEmbeddedFS(), "")
+	recipeReg, err := recipe.GetComponentRegistryFor(dp)
+	if err != nil {
+		t.Fatalf("load component registry: %v", err)
+	}
 	leaves, err := recipe.ResolveLeaves(ctx, recipe.ResolveLeavesOptions{Provider: dp, Version: "declared-images"})
 	if err != nil {
 		t.Fatalf("resolve leaf recipes: %v", err)
@@ -124,10 +166,80 @@ func TestDeclaredImagesAnchored(t *testing.T) {
 		if rc, ok := byName[name]; ok {
 			c = &rc
 		}
-		for _, problem := range declaredProblems(name, d, chartPins(name, c, variants, leaves)) {
+		pins := chartPins(name, c, variants, leaves)
+		if pins.manifests, err = manifestPins(ctx, dp, recipeReg.Get(name), leaves, name); err != nil {
+			t.Errorf("component %q: %v", name, err)
+			continue
+		}
+		if c != nil && c.kind() == kindManifest {
+			surveyed, warnings, _, surveyErr := embeddedManifestImages(repoRoot, name, driverTargets)
+			if surveyErr != nil {
+				t.Errorf("component %q: %v", name, surveyErr)
+				continue
+			}
+			for _, w := range warnings {
+				t.Errorf("component %q: the BOM survey of its manifests warns, so make bom-docs fails: %s", name, w)
+			}
+			addManifestPin(pins.manifests, surveyed, "the BOM survey")
+		}
+		for _, problem := range declaredProblems(name, d, pins) {
 			t.Error(problem)
 		}
 	}
+}
+
+// manifestPins returns the manifest deployments of the named component: that
+// of cfg, its registry entry, when non-nil, and that of each leaf recipe that
+// enables it, each with no Helm chart or Kustomize source and at least one
+// manifestFiles or preManifestFiles entry. It returns an error when a manifest
+// cannot be read or its images cannot be extracted.
+func manifestPins(
+	ctx context.Context,
+	dp recipe.DataProvider,
+	cfg *recipe.ComponentConfig,
+	leaves []recipe.ResolvedLeaf,
+	name string,
+) (map[string]*manifestPin, error) {
+
+	pins := map[string]*manifestPin{}
+	add := func(ref recipe.ComponentRef, by string) error {
+		files := slices.Concat(ref.ManifestFiles, ref.PreManifestFiles)
+		if ref.HasExternalChart() || ref.Type == recipe.ComponentTypeKustomize || len(files) == 0 {
+			return nil
+		}
+		var images []string
+		for _, p := range files {
+			data, err := recipe.GetManifestContentWithContext(ctx, dp, p)
+			if err != nil {
+				return err
+			}
+			set, err := bom.ExtractImageSetFromYAML(data)
+			if err != nil {
+				return errors.Wrap(errors.ErrCodeInvalidRequest, "extract images from "+p, err)
+			}
+			images = append(images, set.Images...)
+		}
+		addManifestPin(pins, images, by)
+		return nil
+	}
+	if cfg != nil {
+		ref := recipe.ComponentRef{Name: name}
+		ref.ApplyRegistryDefaults(cfg)
+		if err := add(ref, "the registry"); err != nil {
+			return nil, err
+		}
+	}
+	for _, leaf := range leaves {
+		for _, ref := range leaf.Result.ComponentRefs {
+			if ref.Name != name || !ref.IsEnabled() {
+				continue
+			}
+			if err := add(ref, "leaf recipe "+leaf.Entry.Name); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return pins, nil
 }
 
 // chartPins returns the chart pins of the named component that the registry
@@ -141,11 +253,8 @@ func chartPins(name string, c *component, variants []bom.VariantResult, leaves [
 		}
 		m[p].Insert(by...)
 	}
-	switch {
-	case c == nil:
-	case c.kind() != kindHelm:
-		pins.registryWithoutChart = true
-	default:
+	pins.registryKustomize = c != nil && c.kind() == kindKustomize
+	if c != nil && c.kind() == kindHelm {
 		add(pins.deployed, newChartPin(c.Helm.DefaultRepository, c.effectiveChart(), c.Helm.DefaultVersion), "the registry")
 		for _, v := range variants {
 			if v.Name == name {
@@ -163,27 +272,28 @@ func chartPins(name string, c *component, variants []bom.VariantResult, leaves [
 	return pins
 }
 
-// declaredProblems returns the pins in pins that d, the images.yaml of the
-// named component, has no entry for, and the entries of d that match none of
-// them. Each pin is looked up with bom.DeclaredImages.ChartFor, as make
+// declaredProblems returns the pins and manifest deployments in pins that d,
+// the images.yaml of the named component, has no entry for, and the entries of
+// d that match none of them. Each is looked up with
+// bom.DeclaredImages.ChartFor or bom.DeclaredImages.ManifestsFor, as make
 // bom-docs looks it up. A surveyed pin that is also deployed is reported once,
 // as deployed. A nil d is a missing file, which is a problem, since only a
-// component in declaredRequiredComponents is checked without one. A file with
-// manifests entries is the only problem reported for it, whatever its pins
-// and registry entry. So is any other file on a component the registry
-// deploys with no Helm chart. make bom-docs rejects both outright for a
-// component in the registry.
+// component in declaredRequiredComponents is checked without one. A file on a
+// component the registry deploys from a Kustomize source is the only problem
+// reported for it, since make bom-docs rejects the file outright. A template
+// on a manifests entry is a problem, as make bom-docs reports it.
 func declaredProblems(name string, d *bom.DeclaredImages, pins componentPins) []string {
 	if d == nil {
 		return []string{missingDeclaredImages(name).Error()}
 	}
-	if len(d.Manifests) > 0 {
-		return []string{declaredManifests(name).Error()}
-	}
-	if pins.registryWithoutChart {
-		return []string{declaredWithoutChart(name).Error()}
+	if pins.registryKustomize {
+		_, err := d.LaunchedFor(bom.DeployedComponent{Type: kindKustomize})
+		return []string{err.Error()}
 	}
 	var problems []string
+	if err := manifestTemplate(name, d); err != nil {
+		problems = append(problems, err.Error())
+	}
 	used := sets.New[*bom.DeclaredChart]()
 	for _, p := range sortedPins(pins.deployed) {
 		entry, err := d.ChartFor(p.Repository, p.Chart, p.Version)
@@ -213,6 +323,23 @@ func declaredProblems(name string, d *bom.DeclaredImages, pins componentPins) []
 				name, bom.DeclaredImagesFile, newChartPin(c.Repository, c.Chart, c.SourceVersion)))
 		}
 	}
+	usedManifests := sets.New[*bom.DeclaredManifest]()
+	for _, key := range slices.Sorted(maps.Keys(pins.manifests)) {
+		p := pins.manifests[key]
+		entries, err := d.ManifestsFor(p.images)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("manifests of %s: %v", strings.Join(sets.List(p.by), ", "), err))
+			continue
+		}
+		usedManifests.Insert(entries...)
+	}
+	for i := range d.Manifests {
+		if m := &d.Manifests[i]; !usedManifests.Has(m) {
+			problems = append(problems, fmt.Sprintf("the recipes/components/%s/%s entry for operator image %s, which "+
+				"no manifest that the registry, a leaf recipe or the BOM survey reads deploys, is stale. Delete it",
+				name, bom.DeclaredImagesFile, m.OperatorImage))
+		}
+	}
 	return problems
 }
 
@@ -224,7 +351,15 @@ func sortedPins(m map[chartPin]sets.Set[string]) []chartPin {
 }
 
 func TestDeclaredProblems(t *testing.T) {
-	d, err := bom.ParseDeclaredImages("op", []byte(`component: op
+	parse := func(content string) *bom.DeclaredImages {
+		t.Helper()
+		d, err := bom.ParseDeclaredImages("op", []byte(content))
+		if err != nil {
+			t.Fatalf("ParseDeclaredImages() error = %v", err)
+		}
+		return d
+	}
+	charts := parse(`component: op
 charts:
   - repository: oci://example.com/charts
     chart: op
@@ -234,18 +369,19 @@ charts:
     chart: op
     sourceVersion: 0.9.0
     launched: [{image: "example.com/op/initc:0.9.0", source: env}]
-`))
-	if err != nil {
-		t.Fatalf("ParseDeclaredImages() error = %v", err)
-	}
-	manifests, err := bom.ParseDeclaredImages("op", []byte(`component: op
+`)
+	manifestsFile := parse(`component: op
 manifests:
-  - operatorImage: example.com/op/operator:1.0.0
-    launched: [{image: "example.com/op/initc:1.0.0", source: env}]
-`))
-	if err != nil {
-		t.Fatalf("ParseDeclaredImages() error = %v", err)
-	}
+  - operatorImage: example.com/op/operator:v1
+    launched: [{image: "docker.io/library/alpine:3.10", source: compiled-in default}]
+  - operatorImage: example.com/op/helper:v1
+    launched: [{image: "example.com/op/helper-init:v1", source: env}]
+`)
+	templated := parse(`component: op
+manifests:
+  - operatorImage: example.com/op/operator:v1
+    launched: [{image: "docker.io/library/alpine:3.10", template: '{{arg "--init-image"}}', source: flag}]
+`)
 	current := chartPin{Repository: "oci://example.com/charts", Chart: "op", Version: "1.0.0"}
 	previous := chartPin{Repository: "oci://example.com/charts", Chart: "op", Version: "0.9.0"}
 	bumped := chartPin{Repository: "oci://example.com/charts", Chart: "op", Version: "2.0.0"}
@@ -257,19 +393,64 @@ manifests:
 		}
 		return out
 	}
+	both := []string{"example.com/op/helper:v1", "example.com/op/operator:v1"}
+	allManifests := []manifestPin{{images: both, by: sets.New("the registry", "leaf recipe a")}}
 
 	tests := []struct {
-		name         string
-		missing      bool
-		manifests    bool // the file has manifests entries only
-		withoutChart bool
-		deployed     map[chartPin][]string
-		surveyed     map[chartPin][]string
-		want         []string // substrings, one per problem, in order
+		name          string
+		missing       bool
+		manifestsFile bool // the file has the manifests entries, not the charts entries
+		kustomize     bool // the registry deploys the component from a Kustomize source
+		templated     bool // the file has a manifests entry with a template
+		deployed      map[chartPin][]string
+		surveyed      map[chartPin][]string
+		manifests     []manifestPin
+		want          []string // substrings, one per problem, in order
 	}{
 		{name: "every pin has an entry and every entry a pin",
 			deployed: map[chartPin][]string{current: {"the registry", "leaf recipe a"}, mirrored: {"leaf recipe m"}},
 			surveyed: map[chartPin][]string{previous: {"overlay-b"}}},
+		{name: "every manifest deployment has an entry and every entry a deployment", manifestsFile: true,
+			manifests: allManifests},
+		{name: "each manifest entry matched by a different deployment", manifestsFile: true,
+			manifests: []manifestPin{
+				{images: []string{"example.com/op/operator:v1", "example.com/op/sidecar:v3"}, by: sets.New("leaf recipe a")},
+				{images: []string{"example.com/op/helper:v1"}, by: sets.New("leaf recipe b")},
+			}},
+		{name: "manifests deploying another operator version", manifestsFile: true,
+			manifests: []manifestPin{
+				{images: both, by: sets.New("the registry")},
+				{images: []string{"example.com/op/operator:v2"}, by: sets.New("leaf recipe c", "leaf recipe b")},
+			},
+			want: []string{"manifests of leaf recipe b, leaf recipe c: [INVALID_REQUEST] declared images of " +
+				`component "op": no entry for operator image example.com/op/operator:v2, which its manifests deploy`}},
+		{name: "manifests deploying no declared operator", manifestsFile: true,
+			manifests: []manifestPin{
+				{images: both, by: sets.New("the registry")},
+				{images: []string{"example.com/other:1"}, by: sets.New("leaf recipe b")},
+			},
+			want: []string{"manifests of leaf recipe b: [INVALID_REQUEST] declared images of component " +
+				`"op": no entry for an operator image among the images its manifests deploy, ["example.com/other:1"]`}},
+		{name: "stale manifest entry", manifestsFile: true,
+			manifests: []manifestPin{{images: []string{"example.com/op/operator:v1"}, by: sets.New("the registry")}},
+			want: []string{"the recipes/components/op/images.yaml entry for operator image example.com/op/helper:v1, " +
+				"which no manifest that the registry, a leaf recipe or the BOM survey reads deploys, is stale. Delete it"}},
+		{name: "BOM survey that resolves to no entry", manifestsFile: true,
+			manifests: []manifestPin{
+				{images: both, by: sets.New("the registry")},
+				{images: []string{"example.com/op/helper:v1", "example.com/op/operator:v2"}, by: sets.New("the BOM survey")},
+			},
+			want: []string{"manifests of the BOM survey: [INVALID_REQUEST] declared images of component " +
+				`"op": no entry for operator image example.com/op/operator:v2`}},
+		{name: "chart entries of a component with no deployment",
+			want: []string{"entry for chart oci://example.com/charts op@1.0.0", "entry for chart oci://example.com/charts op@0.9.0"}},
+		{name: "manifest entries of a component with no deployment", manifestsFile: true,
+			want: []string{"entry for operator image example.com/op/operator:v1", "entry for operator image example.com/op/helper:v1"}},
+		{name: "manifest deployment of a component whose file has charts entries",
+			deployed:  map[chartPin][]string{current: {"the registry"}, previous: {"leaf recipe a"}},
+			manifests: []manifestPin{{images: both, by: sets.New("leaf recipe b")}},
+			want: []string{"manifests of leaf recipe b: [INVALID_REQUEST] declared images of component " +
+				`"op": no entry for an operator image among the images its manifests deploy`}},
 		{name: "deployed pin with no entry",
 			deployed: map[chartPin][]string{current: {"the registry"}, previous: {"leaf recipe a"}, bumped: {"leaf recipe b"}},
 			want: []string{`chart oci://example.com/charts op@2.0.0, deployed by leaf recipe b: [INVALID_REQUEST] ` +
@@ -290,29 +471,32 @@ manifests:
 		{name: "required component with no file", missing: true,
 			deployed: map[chartPin][]string{current: {"the registry"}},
 			want:     []string{`component "op" has no recipes/components/op/images.yaml`}},
-		{name: "file on a component the registry deploys with no Helm chart", withoutChart: true,
-			deployed: map[chartPin][]string{current: {"leaf recipe a"}},
-			want:     []string{`component "op" declares images in images.yaml but deploys no Helm chart`}},
-		{name: "manifests entries on a component with no pins", manifests: true,
-			want: []string{`component "op" has manifests entries in recipes/components/op/images.yaml`}},
-		{name: "manifests entries on a component with a deployed pin", manifests: true,
-			deployed: map[chartPin][]string{current: {"the registry"}},
-			want:     []string{"which neither make bom-docs nor TestDeclaredImagesAnchored reads yet"}},
-		{name: "manifests entries on a component the registry deploys with no Helm chart", manifests: true,
-			withoutChart: true,
-			want:         []string{`component "op" has manifests entries in recipes/components/op/images.yaml`}},
+		{name: "file on a component the registry deploys from a Kustomize source", kustomize: true,
+			deployed: map[chartPin][]string{current: {"leaf recipe a"}, previous: {"leaf recipe b"}},
+			want:     []string{`component "op" declares images in images.yaml, which does not support a Kustomize source`}},
+		{name: "template on a manifests entry", templated: true,
+			manifests: []manifestPin{{images: []string{"example.com/op/operator:v1"}, by: sets.New("the registry")}},
+			want: []string{`component "op": launched image docker.io/library/alpine:3.10 of the ` +
+				"recipes/components/op/images.yaml entry for operator image example.com/op/operator:v1 has a template"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			file := d
+			file := charts
+			if tt.manifestsFile {
+				file = manifestsFile
+			}
+			if tt.templated {
+				file = templated
+			}
 			if tt.missing {
 				file = nil
 			}
-			if tt.manifests {
-				file = manifests
+			manifests := map[string]*manifestPin{}
+			for _, m := range tt.manifests {
+				manifests[strings.Join(m.images, "\n")] = &m
 			}
 			got := declaredProblems("op", file, componentPins{deployed: pinned(tt.deployed), surveyed: pinned(tt.surveyed),
-				registryWithoutChart: tt.withoutChart})
+				manifests: manifests, registryKustomize: tt.kustomize})
 			if len(got) != len(tt.want) {
 				t.Fatalf("declaredProblems() = %q, want %d problems containing %q", got, len(tt.want), tt.want)
 			}
@@ -329,6 +513,7 @@ func TestChartPins(t *testing.T) {
 	op := component{Name: "op", Helm: helmCfg{DefaultRepository: "https://charts.example.com/",
 		DefaultChart: "example/op", DefaultVersion: "1.0.0"}}
 	manifestOnly := component{Name: "op"}
+	kustomized := component{Name: "op", Kustomize: kustCfg{DefaultSource: "https://github.com/example/op"}}
 	variants := []bom.VariantResult{
 		{Name: "op", Version: "2.0.0", Sources: []string{"overlay-b"}},
 		{Name: "other", Version: "9.0.0", Sources: []string{"overlay-o"}},
@@ -351,11 +536,11 @@ func TestChartPins(t *testing.T) {
 	bumped := chartPin{Repository: "https://charts.example.com", Chart: "op", Version: "2.0.0"}
 
 	tests := []struct {
-		name         string
-		c            *component
-		deployed     map[chartPin][]string
-		surveyed     map[chartPin][]string
-		withoutChart bool
+		name      string
+		c         *component
+		deployed  map[chartPin][]string
+		surveyed  map[chartPin][]string
+		kustomize bool
 	}{
 		{name: "registry and leaf spellings of one chart share a pin", c: &op,
 			deployed: map[chartPin][]string{current: {"leaf recipe a", "the registry"}, bumped: {"leaf recipe b"}},
@@ -363,21 +548,112 @@ func TestChartPins(t *testing.T) {
 		{name: "component missing from the registry keeps its leaf pins",
 			deployed: map[chartPin][]string{current: {"leaf recipe a"}, bumped: {"leaf recipe b"}},
 			surveyed: map[chartPin][]string{}},
-		{name: "registry entry with no Helm chart", c: &manifestOnly, withoutChart: true,
+		{name: "registry entry with no Helm chart", c: &manifestOnly,
+			deployed: map[chartPin][]string{current: {"leaf recipe a"}, bumped: {"leaf recipe b"}},
+			surveyed: map[chartPin][]string{}},
+		{name: "registry entry with a Kustomize source", c: &kustomized, kustomize: true,
 			deployed: map[chartPin][]string{current: {"leaf recipe a"}, bumped: {"leaf recipe b"}},
 			surveyed: map[chartPin][]string{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := chartPins("op", tt.c, variants, leaves)
+			if got.registryKustomize != tt.kustomize {
+				t.Errorf("registryKustomize = %v, want %v", got.registryKustomize, tt.kustomize)
+			}
 			if !maps.EqualFunc(pinLists(got.deployed), tt.deployed, slices.Equal) {
 				t.Errorf("deployed = %v, want %v", pinLists(got.deployed), tt.deployed)
 			}
 			if !maps.EqualFunc(pinLists(got.surveyed), tt.surveyed, slices.Equal) {
 				t.Errorf("surveyed = %v, want %v", pinLists(got.surveyed), tt.surveyed)
 			}
-			if got.registryWithoutChart != tt.withoutChart {
-				t.Errorf("registryWithoutChart = %v, want %v", got.registryWithoutChart, tt.withoutChart)
+		})
+	}
+}
+
+func TestManifestPins(t *testing.T) {
+	deployment := func(image string) []byte {
+		return fmt.Appendf(nil, "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n"+
+			"      containers:\n      - name: c\n        image: %s\n", image)
+	}
+	dp := providertest.NewMap(map[string][]byte{
+		"components/op/manifests/operator.yaml": deployment("example.com/op/operator:v1"),
+		"components/op/manifests/helper.yaml":   deployment("example.com/op/helper:v1"),
+		"components/op/manifests/next.yaml":     deployment("example.com/op/operator:v2"),
+		"components/op/manifests/crd.yaml":      []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n"),
+		"components/op/manifests/bad.yaml":      []byte("image: [unclosed\n"),
+	})
+	cfg := &recipe.ComponentConfig{Name: "op", ManifestFiles: []string{
+		"components/op/manifests/operator.yaml", "components/op/manifests/crd.yaml"}}
+	manifestRef := func(files, pre []string, overrides map[string]any) recipe.ComponentRef {
+		return recipe.ComponentRef{Name: "op", Type: recipe.ComponentTypeHelm, ManifestFiles: files,
+			PreManifestFiles: pre, Overrides: overrides}
+	}
+	leaf := func(name string, refs ...recipe.ComponentRef) recipe.ResolvedLeaf {
+		return recipe.ResolvedLeaf{Entry: recipe.CatalogEntry{Name: name},
+			Result: &recipe.RecipeResult{ComponentRefs: refs}}
+	}
+	leaves := []recipe.ResolvedLeaf{
+		leaf("a", manifestRef([]string{"components/op/manifests/crd.yaml", "components/op/manifests/operator.yaml"}, nil, nil)),
+		leaf("b", manifestRef([]string{"components/op/manifests/next.yaml"},
+			[]string{"components/op/manifests/helper.yaml"}, nil)),
+		leaf("off", manifestRef([]string{"components/op/manifests/next.yaml"}, nil, map[string]any{"enabled": false})),
+		leaf("chart", recipe.ComponentRef{Name: "op", Type: recipe.ComponentTypeHelm, Source: "https://charts.example.com",
+			ManifestFiles: []string{"components/op/manifests/next.yaml"}}),
+		leaf("kustomize", recipe.ComponentRef{Name: "op", Type: recipe.ComponentTypeKustomize,
+			Source: "https://github.com/example/op", ManifestFiles: []string{"components/op/manifests/next.yaml"}}),
+		leaf("other", recipe.ComponentRef{Name: "other", ManifestFiles: []string{"components/op/manifests/next.yaml"}}),
+	}
+
+	tests := []struct {
+		name     string
+		cfg      *recipe.ComponentConfig
+		leaves   []recipe.ResolvedLeaf
+		want     map[string][]string // by, keyed by the images joined with spaces
+		wantCode errors.ErrorCode    // empty when no error is expected
+	}{
+		{name: "registry and leaf deployments of the same images share a pin", cfg: cfg, leaves: leaves,
+			want: map[string][]string{
+				"example.com/op/operator:v1":                          {"leaf recipe a", "the registry"},
+				"example.com/op/helper:v1 example.com/op/operator:v2": {"leaf recipe b"},
+			}},
+		{name: "component missing from the registry keeps its leaf deployments", leaves: leaves[:1],
+			want: map[string][]string{"example.com/op/operator:v1": {"leaf recipe a"}}},
+		{name: "Helm registry entry is not a manifest deployment",
+			cfg:  &recipe.ComponentConfig{Name: "op", Helm: recipe.HelmConfig{DefaultRepository: "https://charts.example.com"}},
+			want: map[string][]string{}},
+		{name: "registry entry whose manifests a leaf recipe supplies is not a deployment",
+			cfg: &recipe.ComponentConfig{Name: "op"}, leaves: leaves[:1],
+			want: map[string][]string{"example.com/op/operator:v1": {"leaf recipe a"}}},
+		{name: "leaf ref with no manifests is not a deployment", leaves: []recipe.ResolvedLeaf{
+			leaf("empty", manifestRef(nil, nil, nil))},
+			want: map[string][]string{}},
+		{name: "missing manifest", leaves: []recipe.ResolvedLeaf{
+			leaf("m", manifestRef([]string{"components/op/manifests/missing.yaml"}, nil, nil))},
+			wantCode: errors.ErrCodeNotFound},
+		{name: "manifest that does not parse", leaves: []recipe.ResolvedLeaf{
+			leaf("m", manifestRef([]string{"components/op/manifests/bad.yaml"}, nil, nil))},
+			wantCode: errors.ErrCodeInvalidRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := manifestPins(t.Context(), dp, tt.cfg, tt.leaves, "op")
+			if tt.wantCode != "" {
+				errorstest.WantReportedCode(t, err, tt.wantCode)
+				return
+			}
+			if err != nil {
+				t.Fatalf("manifestPins() error = %v", err)
+			}
+			by := map[string][]string{}
+			for key, p := range got {
+				if key != strings.Join(p.images, "\n") {
+					t.Errorf("key %q does not join images %q", key, p.images)
+				}
+				by[strings.Join(p.images, " ")] = sets.List(p.by)
+			}
+			if !maps.EqualFunc(by, tt.want, slices.Equal) {
+				t.Errorf("manifestPins() = %v, want %v", by, tt.want)
 			}
 		})
 	}

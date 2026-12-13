@@ -41,15 +41,16 @@ import (
 // images.yaml, so deleting one fails the survey instead of narrowing the BOM.
 var declaredRequiredComponents = sets.New(bom.LaunchingComponents()...)
 
-// readDeclaredImages returns the launched images of the entry that
-// bom.DeclaredImages.ChartFor selects in c's images.yaml for c's registry
-// repository, chart and version, or nil when c has no images.yaml. It returns
-// an ErrCodeNotFound error when c is in declaredRequiredComponents and has no
-// images.yaml, an ErrCodeInvalidRequest error when the file is invalid, has
-// manifests entries, has no entry or several entries that apply, or belongs
-// to a component that deploys no Helm chart, and an ErrCodeInternal error when
-// the recipes directory cannot be opened.
-func readDeclaredImages(repoRoot string, c component, version string) ([]bom.DeclaredImage, error) {
+// readDeclaredImages returns the launched images that bom.DeclaredImages.LaunchedFor
+// selects in c's images.yaml for c's registry repository, chart and version,
+// or, for a manifest component, for manifestImages, the images c's embedded
+// manifests deploy. It returns nil when c has no images.yaml. It returns an
+// ErrCodeNotFound error when c is in declaredRequiredComponents and has no
+// images.yaml, an ErrCodeInvalidRequest error when the file is invalid, has a
+// template on a manifests entry, has no entry or several entries that apply,
+// or belongs to a Kustomize component, and an ErrCodeInternal error when the
+// recipes directory cannot be opened.
+func readDeclaredImages(repoRoot string, c component, version string, manifestImages []string) ([]bom.DeclaredImage, error) {
 	d, found, err := loadDeclaredImages(repoRoot, c.Name)
 	if err != nil {
 		return nil, err
@@ -60,17 +61,16 @@ func readDeclaredImages(repoRoot string, c component, version string) ([]bom.Dec
 		}
 		return nil, nil
 	}
-	if len(d.Manifests) > 0 {
-		return nil, declaredManifests(c.Name)
-	}
-	if c.kind() != kindHelm {
-		return nil, declaredWithoutChart(c.Name)
-	}
-	entry, err := d.ChartFor(c.Helm.DefaultRepository, c.effectiveChart(), version)
-	if err != nil {
+	if err := manifestTemplate(c.Name, d); err != nil {
 		return nil, err
 	}
-	return entry.Launched, nil
+	return d.LaunchedFor(bom.DeployedComponent{
+		Type:           c.kind(),
+		Repository:     c.Helm.DefaultRepository,
+		Chart:          c.effectiveChart(),
+		Version:        version,
+		ManifestImages: manifestImages,
+	})
 }
 
 // verifyTemplates checks that each image in declared with a template resolves
@@ -371,21 +371,23 @@ func loadDeclaredImages(repoRoot, name string) (d *bom.DeclaredImages, found boo
 	return d, true, nil
 }
 
-// declaredManifests returns the ErrCodeInvalidRequest error for an images.yaml
-// with manifests entries.
-func declaredManifests(name string) error {
-	return errors.NewWithContext(errors.ErrCodeInvalidRequest, fmt.Sprintf(
-		"component %q has manifests entries in recipes/components/%s/%s, which neither make bom-docs nor "+
-			"TestDeclaredImagesAnchored reads yet", name, name, bom.DeclaredImagesFile),
-		map[string]any{componentContextKey: name})
-}
-
-// declaredWithoutChart returns the ErrCodeInvalidRequest error for an
-// images.yaml on a component whose registry entry deploys no Helm chart.
-func declaredWithoutChart(name string) error {
-	return errors.NewWithContext(errors.ErrCodeInvalidRequest,
-		fmt.Sprintf("component %q declares images in %s but deploys no Helm chart", name, bom.DeclaredImagesFile),
-		map[string]any{componentContextKey: name})
+// manifestTemplate returns an ErrCodeInvalidRequest error naming the first
+// launched image of a manifests entry in d, the images.yaml of the named
+// component, that has a template. Templates resolve only against a chart
+// render, so one on a manifests entry would never be checked.
+func manifestTemplate(name string, d *bom.DeclaredImages) error {
+	for _, m := range d.Manifests {
+		for _, i := range m.Launched {
+			if i.Template != "" {
+				return errors.NewWithContext(errors.ErrCodeInvalidRequest, fmt.Sprintf(
+					"component %q: launched image %s of the recipes/components/%s/%s entry for operator image %s "+
+						"has a template, which nothing resolves for a manifests entry. Remove it",
+					name, i.Image, name, bom.DeclaredImagesFile, m.OperatorImage),
+					map[string]any{componentContextKey: name})
+			}
+		}
+	}
+	return nil
 }
 
 // missingDeclaredImages returns the ErrCodeNotFound error for a component in
@@ -393,8 +395,8 @@ func declaredWithoutChart(name string) error {
 func missingDeclaredImages(name string) error {
 	return errors.NewWithContext(errors.ErrCodeNotFound, fmt.Sprintf(
 		"component %q has no recipes/components/%s/%s, which bom.LaunchingComponents requires. Restore it, or, "+
-			"if its operator no longer launches images its chart does not render, remove the component from "+
-			"launchingComponents in pkg/bom/declared.go",
+			"if its operator no longer launches images its chart or manifests do not render, remove the component "+
+			"from launchingComponents in pkg/bom/declared.go",
 		name, name, bom.DeclaredImagesFile),
 		map[string]any{componentContextKey: name})
 }

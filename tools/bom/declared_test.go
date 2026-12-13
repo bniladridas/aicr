@@ -56,14 +56,6 @@ charts:
 `, name)
 }
 
-const declaredManifestsFixture = `component: op
-manifests:
-  - operatorImage: example.com/op/operator:1.0.0
-    launched:
-      - image: example.com/op/initc:1.0.0
-        source: INIT_IMAGE env of the operator
-`
-
 // declaredTree returns a recipes tree whose component op has content as its
 // images.yaml, or no images.yaml when content is empty.
 func declaredTree(t *testing.T, content string) string {
@@ -74,6 +66,20 @@ func declaredTree(t *testing.T, content string) string {
 	return writeRecipeTree(t, map[string]string{"components/op/images.yaml": content})
 }
 
+// declaredManifestsFixture is an images.yaml of component op with manifest
+// entries for two operator images.
+const declaredManifestsFixture = `component: op
+manifests:
+  - operatorImage: example.com/op/operator:1.0.0
+    launched:
+      - image: docker.io/library/alpine:3.10
+        source: compiled-in default
+  - operatorImage: example.com/op/helper:1.0.0
+    launched:
+      - image: example.com/op/helper-init:1.0.0
+        source: HELPER_INIT_IMAGE env
+`
+
 func helmOp() component {
 	return component{Name: "op", Helm: helmCfg{DefaultRepository: "https://charts.example.com",
 		DefaultChart: "example/op", DefaultVersion: "1.0.0"}}
@@ -81,13 +87,14 @@ func helmOp() component {
 
 func TestReadDeclaredImages(t *testing.T) {
 	tests := []struct {
-		name     string
-		root     func(t *testing.T) string
-		comp     component
-		version  string
-		want     []string
-		wantCode errors.ErrorCode // empty when no error is expected
-		wantMsg  string
+		name      string
+		root      func(t *testing.T) string
+		comp      component
+		version   string
+		manifests []string // images the component's manifests deploy
+		want      []string
+		wantCode  errors.ErrorCode // empty when no error is expected
+		wantMsg   string
 	}{
 		{
 			name:    "helm entry at the surveyed version",
@@ -119,30 +126,71 @@ func TestReadDeclaredImages(t *testing.T) {
 			wantCode: errors.ErrCodeInvalidRequest, wantMsg: `component "op": no entry for chart https://charts.example.com op@3.0.0`,
 		},
 		{
-			name:     "manifest-only component with a file",
-			root:     func(t *testing.T) string { return declaredTree(t, declaredFixture("op")) },
-			comp:     component{Name: "op"},
-			wantCode: errors.ErrCodeInvalidRequest, wantMsg: `component "op" declares images in images.yaml but deploys no Helm chart`,
+			name:      "manifest-only component with a matching entry",
+			root:      func(t *testing.T) string { return declaredTree(t, declaredManifestsFixture) },
+			comp:      component{Name: "op"},
+			manifests: []string{"example.com/op/operator:1.0.0", "example.com/op/sidecar:1.0.0"},
+			want:      []string{"docker.io/library/alpine:3.10"},
 		},
 		{
-			name:     "manifest-only component with manifests entries",
-			root:     func(t *testing.T) string { return declaredTree(t, declaredManifestsFixture) },
-			comp:     component{Name: "op"},
-			wantCode: errors.ErrCodeInvalidRequest,
-			wantMsg:  `component "op" has manifests entries in recipes/components/op/images.yaml`,
+			name:      "manifest-only component deploying both declared operators",
+			root:      func(t *testing.T) string { return declaredTree(t, declaredManifestsFixture) },
+			comp:      component{Name: "op"},
+			manifests: []string{"example.com/op/helper:1.0.0", "example.com/op/operator:1.0.0"},
+			want:      []string{"docker.io/library/alpine:3.10", "example.com/op/helper-init:1.0.0"},
 		},
 		{
-			name:     "helm component with manifests entries",
-			root:     func(t *testing.T) string { return declaredTree(t, declaredManifestsFixture) },
-			comp:     helmOp(),
-			version:  "1.0.0",
-			wantCode: errors.ErrCodeInvalidRequest, wantMsg: "which neither make bom-docs nor TestDeclaredImagesAnchored",
+			name:      "manifest-only component deploying another operator version",
+			root:      func(t *testing.T) string { return declaredTree(t, declaredManifestsFixture) },
+			comp:      component{Name: "op"},
+			manifests: []string{"example.com/op/operator:2.0.0"},
+			wantCode:  errors.ErrCodeInvalidRequest,
+			wantMsg:   `component "op": no entry for operator image example.com/op/operator:2.0.0, which its manifests deploy`,
+		},
+		{
+			name:      "manifest-only component with no matching entry",
+			root:      func(t *testing.T) string { return declaredTree(t, declaredManifestsFixture) },
+			comp:      component{Name: "op"},
+			manifests: []string{"example.com/other:1.0.0"},
+			wantCode:  errors.ErrCodeInvalidRequest,
+			wantMsg: `component "op": no entry for an operator image among the images its manifests deploy, ` +
+				`["example.com/other:1.0.0"]`,
+		},
+		{
+			name:      "manifest-only component with only chart entries",
+			root:      func(t *testing.T) string { return declaredTree(t, declaredFixture("op")) },
+			comp:      component{Name: "op"},
+			manifests: []string{"example.com/op/operator:1.0.0"},
+			wantCode:  errors.ErrCodeInvalidRequest,
+			wantMsg:   `component "op": no entry for an operator image among the images its manifests deploy`,
+		},
+		{
+			name:      "helm component with only manifest entries",
+			root:      func(t *testing.T) string { return declaredTree(t, declaredManifestsFixture) },
+			comp:      helmOp(),
+			version:   "1.0.0",
+			manifests: []string{"example.com/op/operator:1.0.0"},
+			wantCode:  errors.ErrCodeInvalidRequest,
+			wantMsg:   `component "op": no entry for chart https://charts.example.com op@1.0.0`,
+		},
+		{
+			name: "manifest-only component with a template on a manifests entry",
+			root: func(t *testing.T) string {
+				return declaredTree(t, declaredManifestsFixture+
+					"  - operatorImage: example.com/op/other:1.0.0\n"+
+					"    launched: [{image: example.com/op/x:1.0.0, template: '{{env \"X\"}}', source: env}]\n")
+			},
+			comp:      component{Name: "op"},
+			manifests: []string{"example.com/op/operator:1.0.0"},
+			wantCode:  errors.ErrCodeInvalidRequest,
+			wantMsg: `component "op": launched image example.com/op/x:1.0.0 of the recipes/components/op/images.yaml ` +
+				"entry for operator image example.com/op/other:1.0.0 has a template, which nothing resolves",
 		},
 		{
 			name:     "kustomize component with a file",
 			root:     func(t *testing.T) string { return declaredTree(t, declaredFixture("op")) },
 			comp:     component{Name: "op", Kustomize: kustCfg{DefaultSource: "https://github.com/example/op"}},
-			wantCode: errors.ErrCodeInvalidRequest, wantMsg: "deploys no Helm chart",
+			wantCode: errors.ErrCodeInvalidRequest, wantMsg: "which does not support a Kustomize source",
 		},
 		{
 			name:    "absent file",
@@ -255,7 +303,7 @@ charts:
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := readDeclaredImages(tt.root(t), tt.comp, tt.version)
+			got, err := readDeclaredImages(tt.root(t), tt.comp, tt.version, tt.manifests)
 			if tt.wantCode != "" {
 				errorstest.WantError(t, err, tt.wantCode, tt.wantMsg)
 				return
@@ -520,6 +568,61 @@ func TestSurveyComponentVerifiesTemplates(t *testing.T) {
 				t.Errorf("warnings = %q, want any: %v", warnings, tt.wantWarning)
 			}
 		})
+	}
+}
+
+const opManifest = `
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: op
+spec:
+  template:
+    spec:
+      containers:
+      - name: op
+        image: example.com/op/operator:%s
+`
+
+func TestSurveyComponentDeclaredManifestImages(t *testing.T) {
+	tests := []struct {
+		name     string
+		file     string // images.yaml content
+		operator string // tag of the operator image the manifest deploys
+		want     []string
+		wantMsg  string // substring of the ErrCodeInvalidRequest error, empty when none
+	}{
+		{name: "entry for the deployed operator image", file: declaredManifestsFixture, operator: "1.0.0",
+			want: []string{"docker.io/library/alpine:3.10", "example.com/op/operator:1.0.0"}},
+		{name: "another tag of the declared operator", file: declaredManifestsFixture, operator: "2.0.0",
+			wantMsg: "no entry for operator image example.com/op/operator:2.0.0, which its manifests deploy"},
+		{name: "only chart entries", file: declaredFixture("op"), operator: "1.0.0",
+			wantMsg: `no entry for an operator image among the images its manifests deploy, ` +
+				`["example.com/op/operator:1.0.0"]`},
+	}
+	for _, tt := range tests {
+		for _, skipHelm := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, skipHelm=%v", tt.name, skipHelm), func(t *testing.T) {
+				root := writeRecipeTree(t, map[string]string{
+					"components/op/images.yaml":        tt.file,
+					"components/op/manifests/op.yaml":  fmt.Sprintf(opManifest, tt.operator),
+					"components/op/manifests/README":   "not YAML",
+					"components/op/manifests/crd.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n",
+				})
+				res, err := surveyComponent(context.Background(), root, component{Name: "op"}, &helmtest.MockRenderer{},
+					skipHelm, catalogDriverTargets{})
+				if tt.wantMsg != "" {
+					errorstest.WantError(t, err, errors.ErrCodeInvalidRequest, tt.wantMsg)
+					return
+				}
+				if err != nil {
+					t.Fatalf("surveyComponent() error = %v", err)
+				}
+				if !slices.Equal(res.Images, tt.want) {
+					t.Errorf("images = %v, want %v", res.Images, tt.want)
+				}
+			})
+		}
 	}
 }
 
