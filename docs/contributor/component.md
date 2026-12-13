@@ -917,9 +917,13 @@ repository are duplicates.
 For a component with no Helm chart or Kustomize source, the BOM lists the
 `launched` images of every `manifests` entry whose `operatorImage` is among
 the images of the containers and init containers its embedded manifests run.
-A reference anywhere else in the manifests, such as one a ConfigMap or an env
-value holds, or a container list in a CustomResourceDefinition's schema
-default, does not count, since it is no evidence the operator runs.
+The manifests are rendered first with the component's `values.yaml`, as the
+local-format deployers render them, so an image in a branch those values turn
+off does not count and one a value supplies does. An overlay's value
+overrides are not applied, as for a chart's render. A reference anywhere else
+in the manifests, such as one a ConfigMap or an env value holds, or a
+container list in a CustomResourceDefinition's schema default, does not
+count, since it is no evidence the operator runs.
 References compare as written, so `operatorImage` must be spelled as the
 container's `image` spells it. No entry matching is an error, and so is a
 container that runs another tag or digest of a repository an entry's
@@ -944,7 +948,7 @@ component's manifests.
 no longer matches the chart pins and manifests AICR ships. It looks up each
 chart pin the registry or a leaf recipe deploys, and each version the BOM
 surveys, the way the BOM does. For a component with no chart or Kustomize
-source, it extracts the container images of the `manifestFiles` and
+source, it extracts the rendered container images of the `manifestFiles` and
 `preManifestFiles` that the registry and each leaf recipe deploy, and of the
 embedded manifests the BOM surveys, and looks each set up the same way. It
 fails when one of them resolves to no entry, when an entry matches none of

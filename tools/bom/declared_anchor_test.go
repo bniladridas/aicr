@@ -98,7 +98,9 @@ func addManifestPin(pins map[string]*manifestPin, images []string, by string) {
 //   - Each version the BOM surveys must resolve to an entry, so this test and
 //     make bom-docs agree.
 //   - The container images each manifest deployment of the registry or a
-//     leaf recipe runs must resolve to a manifests entry, and its manifests
+//     leaf recipe runs, rendered with the component's values.yaml as
+//     make bom-docs renders them, must resolve to a manifests entry, and its
+//     manifests
 //     must lie under components/<name>/manifests, which make bom-docs
 //     surveys. A new tag or digest of a declared operator therefore fails
 //     until the file has an entry for it. So does an operator from another
@@ -171,7 +173,7 @@ func TestDeclaredImagesAnchored(t *testing.T) {
 			c = &rc
 		}
 		pins := chartPins(name, c, variants, leaves)
-		if pins.manifests, err = manifestPins(ctx, dp, recipeReg.Get(name), leaves, name); err != nil {
+		if pins.manifests, err = manifestPins(ctx, dp, repoRoot, c, recipeReg.Get(name), leaves, name); err != nil {
 			t.Errorf("component %q: %v", name, err)
 			continue
 		}
@@ -184,7 +186,7 @@ func TestDeclaredImagesAnchored(t *testing.T) {
 			for _, w := range warnings {
 				t.Errorf("component %q: the BOM survey of its manifests warns, so make bom-docs fails: %s", name, w)
 			}
-			surveyed, containerErr := manifestContainerImages(files)
+			surveyed, containerErr := manifestContainerImages(repoRoot, *c, files)
 			if containerErr != nil {
 				t.Errorf("component %q: %v", name, containerErr)
 				continue
@@ -201,24 +203,32 @@ func TestDeclaredImagesAnchored(t *testing.T) {
 // of cfg, its registry entry, when non-nil, and that of each leaf recipe that
 // enables it, each with no Helm chart or Kustomize source and at least one
 // manifestFiles or preManifestFiles entry, keyed by the container images its
-// manifests run. It returns an error when a manifest lies outside
-// components/<name>/manifests, the directory make bom-docs surveys, or cannot
-// be read or does not decode.
+// manifests run, rendered with the component's values.yaml under repoRoot as
+// manifestContainerImages renders them. c is its registry entry in the BOM's
+// form, or nil when the registry has none. It returns an error when a
+// manifest lies outside components/<name>/manifests, the directory make
+// bom-docs surveys, or cannot be read, rendered or decoded.
 func manifestPins(
 	ctx context.Context,
 	dp recipe.DataProvider,
+	repoRoot string,
+	c *component,
 	cfg *recipe.ComponentConfig,
 	leaves []recipe.ResolvedLeaf,
 	name string,
 ) (map[string]*manifestPin, error) {
 
+	comp := component{Name: name}
+	if c != nil {
+		comp = *c
+	}
 	pins := map[string]*manifestPin{}
 	add := func(ref recipe.ComponentRef, by string) error {
 		files := slices.Concat(ref.ManifestFiles, ref.PreManifestFiles)
 		if ref.HasExternalChart() || ref.Type == recipe.ComponentTypeKustomize || len(files) == 0 {
 			return nil
 		}
-		var images []string
+		contents := map[string][]byte{}
 		for _, p := range files {
 			if dir := "components/" + name + "/manifests/"; !strings.HasPrefix(path.Clean(p), dir) {
 				return errors.New(errors.ErrCodeInvalidRequest, fmt.Sprintf("%s deploys manifest %s of component %q "+
@@ -229,11 +239,11 @@ func manifestPins(
 			if err != nil {
 				return err
 			}
-			containers, err := bom.ExtractContainerImagesFromYAML(data)
-			if err != nil {
-				return errors.Wrap(errors.ErrCodeInvalidRequest, "extract container images from "+p, err)
-			}
-			images = append(images, containers...)
+			contents[p] = data
+		}
+		images, err := manifestContainerImages(repoRoot, comp, contents)
+		if err != nil {
+			return err
 		}
 		addManifestPin(pins, images, by)
 		return nil
@@ -600,9 +610,14 @@ func TestManifestPins(t *testing.T) {
 		"components/op/manifests/next.yaml":     deployment("example.com/op/operator:v2"),
 		"components/op/manifests/crd.yaml":      []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n"),
 		"components/op/manifests/bad.yaml":      []byte("image: [unclosed\n"),
+		"components/op/manifests/templated.yaml": []byte("apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n" +
+			"    spec:\n      containers:\n{{- if .Values.op.legacy }}\n      - name: c\n" +
+			"        image: example.com/op/operator:v1\n{{- else }}\n      - name: c\n" +
+			"        image: {{ .Values.op.image }}\n{{- end }}\n"),
 		"components/op/manifests/moved.yaml": append(deployment("example.com/new/operator:v2"),
 			"---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  image: example.com/op/operator:v1\n"...),
 	})
+	root := writeRecipeTree(t, map[string]string{"components/op/values.yaml": "image: example.com/new/operator:v2\n"})
 	cfg := &recipe.ComponentConfig{Name: "op", ManifestFiles: []string{
 		"components/op/manifests/operator.yaml", "components/op/manifests/crd.yaml"}}
 	manifestRef := func(files, pre []string, overrides map[string]any) recipe.ComponentRef {
@@ -645,6 +660,9 @@ func TestManifestPins(t *testing.T) {
 		{name: "manifest path that leaves the manifests directory", leaves: []recipe.ResolvedLeaf{
 			leaf("m", manifestRef([]string{"components/op/manifests/../../shared/operator.yaml"}, nil, nil))},
 			wantCode: errors.ErrCodeInvalidRequest},
+		{name: "image in a branch the values turn off, and one a value supplies", leaves: []recipe.ResolvedLeaf{
+			leaf("t", manifestRef([]string{"components/op/manifests/templated.yaml"}, nil, nil))},
+			want: map[string][]string{"example.com/new/operator:v2": {"leaf recipe t"}}},
 		{name: "image outside a container is not part of a deployment", leaves: []recipe.ResolvedLeaf{
 			leaf("m", manifestRef([]string{"components/op/manifests/moved.yaml"}, nil, nil))},
 			want: map[string][]string{"example.com/new/operator:v2": {"leaf recipe m"}}},
@@ -666,7 +684,7 @@ func TestManifestPins(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := manifestPins(t.Context(), dp, tt.cfg, tt.leaves, "op")
+			got, err := manifestPins(t.Context(), dp, root, nil, tt.cfg, tt.leaves, "op")
 			if tt.wantCode != "" {
 				errorstest.WantReportedCode(t, err, tt.wantCode)
 				return

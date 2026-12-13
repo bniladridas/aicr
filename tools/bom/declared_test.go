@@ -591,6 +591,7 @@ func TestSurveyComponentDeclaredManifestImages(t *testing.T) {
 		file     string // images.yaml content
 		operator string // tag of the operator image the manifest deploys
 		manifest string // the whole operator manifest, in place of opManifest at operator, when set
+		values   string // the component's values.yaml, absent when empty
 		want     []string
 		wantMsg  string // substring of the ErrCodeInvalidRequest error, empty when none
 	}{
@@ -614,6 +615,17 @@ func TestSurveyComponentDeclaredManifestImages(t *testing.T) {
 				"      containers:\n      - {name: op, image: docker.io/acme/operator:1.0.0}\n" +
 				"      - {name: shadow, image: acme/operator}\n",
 			wantMsg: "no entry for operator image acme/operator, which its manifests deploy"},
+		{name: "operator image a value supplies, an older one in a branch the values turn off",
+			file: declaredManifestsFixture, values: "image: example.com/op/operator:1.0.0\n",
+			manifest: "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: op\nspec:\n  template:\n    spec:\n" +
+				"      containers:\n{{- if .Values.op.legacy }}\n      - name: op\n" +
+				"        image: example.com/op/operator:0.9.0\n{{- else }}\n      - name: op\n" +
+				"        image: {{ .Values.op.image }}\n{{- end }}\n",
+			want: []string{"docker.io/library/alpine:3.10", "example.com/op/operator:0.9.0"}},
+		{name: "manifest that does not render", file: declaredManifestsFixture, manifest: "{{ fail \"boom\" }}\n",
+			wantMsg: "render components/op/manifests/op.yaml"},
+		{name: "values that do not parse", file: declaredManifestsFixture, values: "a: [b\n",
+			manifest: fmt.Sprintf(opManifest, "1.0.0"), wantMsg: "values.yaml"},
 		{name: "manifest that does not decode", file: declaredManifestsFixture, manifest: "a: [b\n",
 			wantMsg: "extract container images from components/op/manifests/op.yaml"},
 		{name: "another tag of the declared operator outside a container", file: declaredManifestsFixture,
@@ -628,12 +640,16 @@ func TestSurveyComponentDeclaredManifestImages(t *testing.T) {
 				if manifest == "" {
 					manifest = fmt.Sprintf(opManifest, tt.operator)
 				}
-				root := writeRecipeTree(t, map[string]string{
+				files := map[string]string{
 					"components/op/images.yaml":        tt.file,
 					"components/op/manifests/op.yaml":  manifest,
 					"components/op/manifests/README":   "not YAML",
 					"components/op/manifests/crd.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n",
-				})
+				}
+				if tt.values != "" {
+					files["components/op/values.yaml"] = tt.values
+				}
+				root := writeRecipeTree(t, files)
 				res, err := surveyComponent(context.Background(), root, component{Name: "op"}, &helmtest.MockRenderer{},
 					skipHelm, catalogDriverTargets{})
 				if tt.wantMsg != "" {

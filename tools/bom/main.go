@@ -456,7 +456,7 @@ func surveyComponent(
 
 	var containerImages []string
 	if c.kind() == kindManifest {
-		if containerImages, err = manifestContainerImages(manifests); err != nil {
+		if containerImages, err = manifestContainerImages(repoRoot, c, manifests); err != nil {
 			return res, err
 		}
 	}

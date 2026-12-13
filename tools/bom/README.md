@@ -81,7 +81,8 @@ supply-chain dashboards without conversion.
   entry for each surveyed chart version, default and variant, with or
   without `-skip-helm`. For a component with no Helm chart or Kustomize
   source, it adds those of each `manifests` entry whose `operatorImage` is
-  the image of a container the component's embedded manifests run. A file
+  the image of a container the component's embedded manifests run, rendered
+  with its `values.yaml`. A manifest that does not render fails too. A file
   with no entry for a surveyed version, a manifest component whose embedded
   manifests run no declared operator image as a container or run another tag
   or digest of one, a manifest that does not decode, an invalid file, a

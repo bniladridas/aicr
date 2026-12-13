@@ -96,19 +96,9 @@ func verifyTemplates(repoRoot string, c component, declared []bom.DeclaredImage,
 	renders := [][]byte{chartRender}
 	var problems []string
 	if len(manifests) > 0 {
-		values, err := loadBaseValues(repoRoot, c.Name)
+		input, err := manifestRenderInput(repoRoot, c)
 		if err != nil {
 			return err
-		}
-		input := manifest.RenderInput{
-			ComponentName: c.Name,
-			Namespace:     c.Helm.DefaultNamespace,
-			// The local-format deployers name the chart without its repository
-			// prefix. Flux renders manifests in a generated <name>-pre or
-			// <name>-post chart instead, with that name and the AICR version.
-			ChartName:    path.Base(c.effectiveChart()),
-			ChartVersion: deployer.NormalizeVersionWithDefault(helm.ChartVersion(c.Helm.DefaultRepository, c.Helm.DefaultVersion)),
-			Values:       values,
 		}
 		for _, p := range slices.Sorted(maps.Keys(manifests)) {
 			out, renderErr := manifest.Render(manifests[p], input)
@@ -371,15 +361,49 @@ func loadDeclaredImages(repoRoot, name string) (d *bom.DeclaredImages, found boo
 	return d, true, nil
 }
 
+// manifestRenderInput returns the input that renders c's manifests with c's
+// values.yaml as the local-format deployers render them. It returns the errors
+// of loadBaseValues.
+func manifestRenderInput(repoRoot string, c component) (manifest.RenderInput, error) {
+	values, err := loadBaseValues(repoRoot, c.Name)
+	if err != nil {
+		return manifest.RenderInput{}, err
+	}
+	return manifest.RenderInput{
+		ComponentName: c.Name,
+		Namespace:     c.Helm.DefaultNamespace,
+		// The local-format deployers name the chart without its repository
+		// prefix. Flux renders manifests in a generated <name>-pre or
+		// <name>-post chart instead, with that name and the AICR version.
+		ChartName:    path.Base(c.effectiveChart()),
+		ChartVersion: deployer.NormalizeVersionWithDefault(helm.ChartVersion(c.Helm.DefaultRepository, c.Helm.DefaultVersion)),
+		Values:       values,
+	}, nil
+}
+
 // manifestContainerImages returns the container images of files, the contents
-// of a component's manifests keyed by path, as
-// bom.ExtractContainerImagesFromYAML returns them. Only a container image is
-// evidence of the operator a manifests entry keys on. It returns an
-// ErrCodeInvalidRequest error naming a file that does not decode.
-func manifestContainerImages(files map[string][]byte) ([]string, error) {
+// of c's manifests keyed by path, each rendered with c's values.yaml as the
+// local-format deployers render it, as bom.ExtractContainerImagesFromYAML
+// returns them. Only a container image the render runs is evidence of the
+// operator a manifests entry keys on, so an image in a branch the values turn
+// off does not count, and one a value supplies does. It returns an
+// ErrCodeInvalidRequest error naming a file that does not render or decode,
+// and the errors of loadBaseValues.
+func manifestContainerImages(repoRoot string, c component, files map[string][]byte) ([]string, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	input, err := manifestRenderInput(repoRoot, c)
+	if err != nil {
+		return nil, err
+	}
 	var out []string
 	for _, p := range slices.Sorted(maps.Keys(files)) {
-		images, err := bom.ExtractContainerImagesFromYAML(files[p])
+		rendered, err := manifest.Render(files[p], input)
+		if err != nil {
+			return nil, errors.Wrap(errors.ErrCodeInvalidRequest, "render "+p, err)
+		}
+		images, err := bom.ExtractContainerImagesFromYAML(rendered)
 		if err != nil {
 			return nil, errors.Wrap(errors.ErrCodeInvalidRequest, "extract container images from "+p, err)
 		}
