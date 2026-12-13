@@ -864,7 +864,7 @@ charts:
   ```
 
   `make bom-docs` and `TestDeclaredImagesAnchored` look the entries up by
-  the images the vendored manifests deploy, as described below, so a
+  the container images the vendored manifests run, as described below, so a
   change to the operator image fails until the file has an entry for the
   new reference. A template resolves only against a chart render, so
   neither checks one on a `manifests` entry, and both reject one. `aicr
@@ -910,17 +910,20 @@ repository are duplicates.
 
 For a component with no Helm chart or Kustomize source, the BOM lists the
 `launched` images of every `manifests` entry whose `operatorImage` is among
-the images its embedded manifests deploy. References compare as written, the
-way the image scan returns them, so `operatorImage` must be spelled as the
-manifest spells it. No entry matching is an error, and so is a manifest that
-deploys another tag or digest of a repository an entry's `operatorImage`
-names, even beside a matching one.
+the images of the containers and init containers its embedded manifests run.
+A reference anywhere else in the manifests, such as one a ConfigMap or an env
+value holds, does not count, since it is no evidence the operator runs.
+References compare as written, so `operatorImage` must be spelled as the
+container's `image` spells it. No entry matching is an error, and so is a
+container that runs another tag or digest of a repository an entry's
+`operatorImage` names, even beside a matching one.
 
 `make bom-docs`, `make lint` (through `bom-pinning-check`) and so
 `make qualify` fail when a surveyed version has no entry, when several
 entries from other repositories match, when the embedded manifests of a
-component with no chart deploy no declared operator image or another tag or
-digest of one, when the file is invalid, when a `manifests` entry has a
+component with no chart run no declared operator image as a container, or
+run another tag or digest of one, when a manifest of such a component does
+not decode, when the file is invalid, when a `manifests` entry has a
 template, when a Kustomize component has the file, or when a component in
 `launchingComponents` in `pkg/bom/declared.go` has no file. A Helm
 component with only `manifests` entries, and a manifest component with only
@@ -934,7 +937,7 @@ component's manifests.
 file no longer matches the chart pins and manifests AICR ships. It looks up
 each chart pin the registry or a leaf recipe deploys, and each version the
 BOM surveys, the way the BOM does. For a component with no chart or
-Kustomize source, it extracts the images of the `manifestFiles` and
+Kustomize source, it extracts the container images of the `manifestFiles` and
 `preManifestFiles` that the registry and each leaf recipe deploy, and of the
 embedded manifests the BOM surveys, and looks each set up the same way. It
 fails when one of them resolves to no entry, when an entry matches none of

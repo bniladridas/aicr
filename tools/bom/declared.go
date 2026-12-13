@@ -43,8 +43,8 @@ var declaredRequiredComponents = sets.New(bom.LaunchingComponents()...)
 
 // readDeclaredImages returns the launched images that bom.DeclaredImages.LaunchedFor
 // selects in c's images.yaml for c's registry repository, chart and version,
-// or, for a manifest component, for manifestImages, the images c's embedded
-// manifests deploy. It returns nil when c has no images.yaml. It returns an
+// or, for a manifest component, for manifestImages, the container images c's
+// embedded manifests run. It returns nil when c has no images.yaml. It returns an
 // ErrCodeNotFound error when c is in declaredRequiredComponents and has no
 // images.yaml, an ErrCodeInvalidRequest error when the file is invalid, has a
 // template on a manifests entry, has no entry or several entries that apply,
@@ -369,6 +369,23 @@ func loadDeclaredImages(repoRoot, name string) (d *bom.DeclaredImages, found boo
 		return nil, false, err
 	}
 	return d, true, nil
+}
+
+// manifestContainerImages returns the container images of files, the contents
+// of a component's manifests keyed by path, as
+// bom.ExtractContainerImagesFromYAML returns them. Only a container image is
+// evidence of the operator a manifests entry keys on. It returns an
+// ErrCodeInvalidRequest error naming a file that does not decode.
+func manifestContainerImages(files map[string][]byte) ([]string, error) {
+	var out []string
+	for _, p := range slices.Sorted(maps.Keys(files)) {
+		images, err := bom.ExtractContainerImagesFromYAML(files[p])
+		if err != nil {
+			return nil, errors.Wrap(errors.ErrCodeInvalidRequest, "extract container images from "+p, err)
+		}
+		out = append(out, images...)
+	}
+	return out, nil
 }
 
 // manifestTemplate returns an ErrCodeInvalidRequest error naming the first

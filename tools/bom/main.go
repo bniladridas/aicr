@@ -454,7 +454,13 @@ func surveyComponent(
 		images[i] = struct{}{}
 	}
 
-	declared, err := readDeclaredImages(repoRoot, c, version, manifestImages)
+	var containerImages []string
+	if c.kind() == kindManifest {
+		if containerImages, err = manifestContainerImages(manifests); err != nil {
+			return res, err
+		}
+	}
+	declared, err := readDeclaredImages(repoRoot, c, version, containerImages)
 	if err != nil {
 		return res, err
 	}

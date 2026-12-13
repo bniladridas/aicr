@@ -80,10 +80,11 @@ supply-chain dashboards without conversion.
 - A component's `images.yaml` adds the `launched` images of its `charts`
   entry for each surveyed chart version, default and variant, with or
   without `-skip-helm`. For a component with no Helm chart or Kustomize
-  source, it adds those of each `manifests` entry whose `operatorImage` the
-  component's embedded manifests deploy. A file with no entry for a surveyed
-  version, a manifest component whose embedded manifests deploy no declared
-  operator image or another tag or digest of one, an invalid file, a
+  source, it adds those of each `manifests` entry whose `operatorImage` is
+  the image of a container the component's embedded manifests run. A file
+  with no entry for a surveyed version, a manifest component whose embedded
+  manifests run no declared operator image as a container or run another tag
+  or digest of one, a manifest that does not decode, an invalid file, a
   template on a `manifests` entry, a file on a Kustomize component, or a
   missing file for a component in
   `launchingComponents` in `pkg/bom/declared.go` fails the run in every

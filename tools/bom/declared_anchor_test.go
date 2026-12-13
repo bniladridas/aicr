@@ -172,13 +172,18 @@ func TestDeclaredImagesAnchored(t *testing.T) {
 			continue
 		}
 		if c != nil && c.kind() == kindManifest {
-			surveyed, warnings, _, surveyErr := embeddedManifestImages(repoRoot, name, driverTargets)
+			_, warnings, files, surveyErr := embeddedManifestImages(repoRoot, name, driverTargets)
 			if surveyErr != nil {
 				t.Errorf("component %q: %v", name, surveyErr)
 				continue
 			}
 			for _, w := range warnings {
 				t.Errorf("component %q: the BOM survey of its manifests warns, so make bom-docs fails: %s", name, w)
+			}
+			surveyed, containerErr := manifestContainerImages(files)
+			if containerErr != nil {
+				t.Errorf("component %q: %v", name, containerErr)
+				continue
 			}
 			addManifestPin(pins.manifests, surveyed, "the BOM survey")
 		}
@@ -191,8 +196,9 @@ func TestDeclaredImagesAnchored(t *testing.T) {
 // manifestPins returns the manifest deployments of the named component: that
 // of cfg, its registry entry, when non-nil, and that of each leaf recipe that
 // enables it, each with no Helm chart or Kustomize source and at least one
-// manifestFiles or preManifestFiles entry. It returns an error when a manifest
-// cannot be read or its images cannot be extracted.
+// manifestFiles or preManifestFiles entry, keyed by the container images its
+// manifests run. It returns an error when a manifest cannot be read or does
+// not decode.
 func manifestPins(
 	ctx context.Context,
 	dp recipe.DataProvider,
@@ -213,11 +219,11 @@ func manifestPins(
 			if err != nil {
 				return err
 			}
-			set, err := bom.ExtractImageSetFromYAML(data)
+			containers, err := bom.ExtractContainerImagesFromYAML(data)
 			if err != nil {
-				return errors.Wrap(errors.ErrCodeInvalidRequest, "extract images from "+p, err)
+				return errors.Wrap(errors.ErrCodeInvalidRequest, "extract container images from "+p, err)
 			}
-			images = append(images, set.Images...)
+			images = append(images, containers...)
 		}
 		addManifestPin(pins, images, by)
 		return nil
@@ -582,6 +588,8 @@ func TestManifestPins(t *testing.T) {
 		"components/op/manifests/next.yaml":     deployment("example.com/op/operator:v2"),
 		"components/op/manifests/crd.yaml":      []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n"),
 		"components/op/manifests/bad.yaml":      []byte("image: [unclosed\n"),
+		"components/op/manifests/moved.yaml": append(deployment("example.com/new/operator:v2"),
+			"---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  image: example.com/op/operator:v1\n"...),
 	})
 	cfg := &recipe.ComponentConfig{Name: "op", ManifestFiles: []string{
 		"components/op/manifests/operator.yaml", "components/op/manifests/crd.yaml"}}
@@ -619,6 +627,9 @@ func TestManifestPins(t *testing.T) {
 			}},
 		{name: "component missing from the registry keeps its leaf deployments", leaves: leaves[:1],
 			want: map[string][]string{"example.com/op/operator:v1": {"leaf recipe a"}}},
+		{name: "image outside a container is not part of a deployment", leaves: []recipe.ResolvedLeaf{
+			leaf("m", manifestRef([]string{"components/op/manifests/moved.yaml"}, nil, nil))},
+			want: map[string][]string{"example.com/new/operator:v2": {"leaf recipe m"}}},
 		{name: "Helm registry entry is not a manifest deployment",
 			cfg:  &recipe.ComponentConfig{Name: "op", Helm: recipe.HelmConfig{DefaultRepository: "https://charts.example.com"}},
 			want: map[string][]string{}},

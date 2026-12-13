@@ -1772,3 +1772,75 @@ spec:
 		t.Errorf("ExtractImageSetFromYAML() error = %v, want invalid structured image descriptor", err)
 	}
 }
+
+func TestExtractContainerImagesFromYAML(t *testing.T) {
+	tests := []struct {
+		name     string
+		data     string
+		want     []string
+		wantCode errors.ErrorCode // empty when no error is expected
+	}{
+		{name: "containers and init containers of a workload", data: `kind: Deployment
+spec:
+  template:
+    spec:
+      initContainers: [{name: init, image: example.com/op/init:1.0.0}]
+      containers:
+      - {name: op, image: example.com/op/operator:1.0.0}
+      - {name: sidecar, image: example.com/op/operator:1.0.0}
+`, want: []string{"example.com/op/init:1.0.0", "example.com/op/operator:1.0.0"}},
+		{name: "pod spec nested in a CronJob", data: `kind: CronJob
+spec:
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers: [{name: job, image: example.com/op/job:1.0.0}]
+`, want: []string{"example.com/op/job:1.0.0"}},
+		{name: "image outside a container", data: `kind: ConfigMap
+data:
+  image: example.com/op/operator:0.9.0
+---
+kind: Deployment
+spec:
+  template:
+    spec:
+      containers:
+      - name: op
+        image: example.com/op/operator:1.0.0
+        env: [{name: INIT_IMAGE, value: example.com/op/init:1.0.0}]
+        args: [--helper-image=example.com/op/helper:1.0.0]
+`, want: []string{"example.com/op/operator:1.0.0"}},
+		{name: "templated image skipped, rest of the file read", data: `kind: Deployment
+spec:
+  template:
+    spec:
+      containers:
+      - name: op
+        image: {{ .Values.image }}
+      - name: helper
+        image: example.com/op/helper:1.0.0
+{{- if .Values.extra }}
+      - name: extra
+        image: example.com/op/extra:1.0.0
+{{- end }}
+`, want: []string{"example.com/op/extra:1.0.0", "example.com/op/helper:1.0.0"}},
+		{name: "no workload", data: "kind: ConfigMap\ndata: {a: b}\n"},
+		{name: "document that does not decode", data: "a: [b", wantCode: errors.ErrCodeInvalidRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ExtractContainerImagesFromYAML([]byte(tt.data))
+			if tt.wantCode != "" {
+				errorstest.WantReportedCode(t, err, tt.wantCode)
+				return
+			}
+			if err != nil {
+				t.Fatalf("ExtractContainerImagesFromYAML() error = %v", err)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("ExtractContainerImagesFromYAML() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

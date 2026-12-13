@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"aicr.run/pkg/bom"
@@ -589,6 +590,7 @@ func TestSurveyComponentDeclaredManifestImages(t *testing.T) {
 		name     string
 		file     string // images.yaml content
 		operator string // tag of the operator image the manifest deploys
+		manifest string // the whole operator manifest, in place of opManifest at operator, when set
 		want     []string
 		wantMsg  string // substring of the ErrCodeInvalidRequest error, empty when none
 	}{
@@ -599,13 +601,29 @@ func TestSurveyComponentDeclaredManifestImages(t *testing.T) {
 		{name: "only chart entries", file: declaredFixture("op"), operator: "1.0.0",
 			wantMsg: `no entry for an operator image among the images its manifests deploy, ` +
 				`["example.com/op/operator:1.0.0"]`},
+		{name: "operator moved to another repository, its old reference kept in a ConfigMap",
+			file: declaredManifestsFixture,
+			manifest: strings.Replace(fmt.Sprintf(opManifest, "2.0.0"), "example.com/op/operator", "example.com/new/operator", 1) +
+				"---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  image: example.com/op/operator:1.0.0\n",
+			wantMsg: `no entry for an operator image among the images its manifests deploy, ` +
+				`["example.com/new/operator:2.0.0"]`},
+		{name: "manifest that does not decode", file: declaredManifestsFixture, manifest: "a: [b\n",
+			wantMsg: "extract container images from components/op/manifests/op.yaml"},
+		{name: "another tag of the declared operator outside a container", file: declaredManifestsFixture,
+			manifest: fmt.Sprintf(opManifest, "1.0.0") +
+				"---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  image: example.com/op/operator:0.9.0\n",
+			want: []string{"docker.io/library/alpine:3.10", "example.com/op/operator:0.9.0", "example.com/op/operator:1.0.0"}},
 	}
 	for _, tt := range tests {
 		for _, skipHelm := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, skipHelm=%v", tt.name, skipHelm), func(t *testing.T) {
+				manifest := tt.manifest
+				if manifest == "" {
+					manifest = fmt.Sprintf(opManifest, tt.operator)
+				}
 				root := writeRecipeTree(t, map[string]string{
 					"components/op/images.yaml":        tt.file,
-					"components/op/manifests/op.yaml":  fmt.Sprintf(opManifest, tt.operator),
+					"components/op/manifests/op.yaml":  manifest,
 					"components/op/manifests/README":   "not YAML",
 					"components/op/manifests/crd.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n",
 				})
